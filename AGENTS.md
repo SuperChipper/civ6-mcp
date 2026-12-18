@@ -70,6 +70,21 @@ Five reflection fields each turn (all required, non-empty):
 - **planning**: Concrete actions for the next 5-10 turns — specific builds, moves, research targets with turn estimates.
 - **hypothesis**: Specific predictions — attack timing, milestone turns, biggest risks.
 
+### World-era reports
+
+When `end_turn` returns `[时代战报]`, write a short report **before the next
+`end_turn`**. Confirm the actual age with `get_dedications` (the new score
+thresholds are for the next transition). Use `get_diary` to compare the prior
+plan with the outcome: situation and yields, a key decision and why, what you
+expected vs. what happened, and a testable prediction for the coming era.
+If the prior prediction is missing, say so rather than inventing one.
+
+Save the Markdown report at the suggested path under
+`~/.civ6-mcp/reports/<civ>_<seed>/T<turn>.md`, creating directories and using
+a fresh suffix for replays. Print the **full report in chat**, even if storage
+is unavailable (say if not saved). The reminder itself does not write a report
+or take a screenshot. Per-turn diary and autosave behavior are unchanged.
+
 ## Strategic Checkpoints
 
 Periodic checks worth doing regularly. The game doesn't surface most of this proactively.

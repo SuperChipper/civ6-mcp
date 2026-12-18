@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from civ_mcp import lua as lq
 from civ_mcp.connection import GameConnection
+from civ_mcp.diary import era_report_reminder
 from civ_mcp.lua.settle_scan import build_site_scan
 from civ_mcp.settlement import parse_scan
 from civ_mcp.run_id import safe_filename_part
@@ -1474,6 +1475,8 @@ class GameState:
             current_research=overview.current_research,
             current_civic=overview.current_civic,
             stockpiles=stockpiles,
+            overview=overview,
+            game_identity=self._game_identity,
         )
 
     @staticmethod
@@ -1482,6 +1485,10 @@ class GameState:
     ) -> list[lq.TurnEvent]:
         """Compare two snapshots and generate events."""
         events: list[lq.TurnEvent] = []
+
+        reminder = era_report_reminder(before, after)
+        if reminder:
+            events.append(lq.TurnEvent(priority=1, category="era", message=reminder))
 
         # --- Unit events ---
         for uid, ub in before.units.items():

@@ -496,6 +496,8 @@ class TurnSnapshot:
     current_research: str
     current_civic: str
     stockpiles: list[ResourceStockpile] = field(default_factory=list)
+    overview: GameOverview | None = None
+    game_identity: tuple[str, int] | None = None
 
 
 @dataclass

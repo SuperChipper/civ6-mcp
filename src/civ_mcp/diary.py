@@ -7,6 +7,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from civ_mcp.lua.models import TurnSnapshot
 
 DIARY_DIR = Path.home() / ".civ6-mcp"
 _REFLECTION_FIELDS = ("tactical", "strategic", "tooling", "planning", "hypothesis")
@@ -15,6 +19,43 @@ _REFLECTION_FIELDS = ("tactical", "strategic", "tooling", "planning", "hypothesi
 def diary_path(civ: str, seed: int, run_id: str) -> Path:
     """Per-game diary file: diary_{civ}_{seed}_{run_id}.jsonl"""
     return DIARY_DIR / f"diary_{civ}_{seed}_{run_id}.jsonl"
+
+
+def era_report_reminder(before: TurnSnapshot, after: TurnSnapshot) -> str | None:
+    """Prompt the player at world-era rollover; the agent writes the report."""
+    old, new = before.overview, after.overview
+    if not old or not new or after.turn <= before.turn:
+        return None
+    if (
+        before.game_identity
+        and after.game_identity
+        and before.game_identity != after.game_identity
+    ):
+        return None
+    # ERA comes from Game.GetEras():GetCurrentEra(), not the player's tech era.
+    if old.era_name == new.era_name or any(
+        name in ("", "Unknown") for name in (old.era_name, new.era_name)
+    ):
+        return None
+
+    filename = f"T{after.turn:04d}.md"
+    if after.game_identity:
+        civ, seed = after.game_identity
+        target = str(DIARY_DIR / "reports" / f"{civ}_{seed}" / filename)
+    else:
+        target = f"本局战报目录下的 {filename}"
+    return (
+        f"[时代战报] T{after.turn} {old.era_name} → {new.era_name} | "
+        f"{new.num_cities}城 {new.total_population}人口，科技 {new.science_yield:.1f}，"
+        f"文化 {new.culture_yield:.1f}，金币 {new.gold_per_turn:+.1f}/回合。"
+        f"换代前 T{before.turn} 时代分 {old.era_score}（黄金线 {old.era_golden_threshold}）；"
+        f"当前 {new.era_score}（新黄金线 {new.era_golden_threshold}）。\n"
+        "    下次 end_turn 前，请用 get_dedications 核实时代类型，参考 get_diary 写短战报："
+        "局势、关键选择及理由、当时预期与实际结果、下一阶段的预测。"
+        "没记录的预期别补编，可附已有截图或存档名。\n"
+        f"    保存到 {target}（按需建目录，重名另存），并在聊天中贴出全文。"
+        "若无法保存，仍贴全文并说明未保存。"
+    )
 
 
 def merge_agent_reflections(
