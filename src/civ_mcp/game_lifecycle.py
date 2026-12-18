@@ -616,6 +616,32 @@ async def _request_lua_load(conn: GameConnection, name: str) -> str | None:
     return None
 
 
+async def try_lua_hang_reload(
+    conn: GameConnection,
+    save_name: str,
+    *,
+    polls: int = 20,
+    interval: float = 0.5,
+) -> bool:
+    """Attempt a lightweight in-game Lua reload to recover from an AI turn hang.
+
+    Returns True only when the save was found AND the old hung session actually
+    unloaded (verified via ``_lua_load_left_session``), so callers can safely
+    fall back to ``restart_and_load`` if the engine is completely frozen.
+    """
+    from .game_launcher import bare_save_name, save_name_error
+
+    if not lua_load_enabled():
+        return False
+    save_name = bare_save_name(save_name)
+    if save_name_error(save_name):
+        return False
+    status = await _request_lua_load(conn, save_name)
+    if status != "FOUND":
+        return False
+    return await _lua_load_left_session(conn, polls=polls, interval=interval)
+
+
 async def load_game_save(conn: GameConnection, save_name: str) -> str:
     """Load a save by name — no list_saves() prerequisite.
 

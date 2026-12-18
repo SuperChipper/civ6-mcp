@@ -10,6 +10,7 @@ import civ_mcp.narrate as nr
 from civ_mcp import lua as lq
 from civ_mcp.connection import LuaError
 from civ_mcp.game_lifecycle import cleanup_old_autosaves, save_game
+from civ_mcp.settings import end_turn_stall_timeout
 
 if TYPE_CHECKING:
     from civ_mcp.game_state import GameState
@@ -135,6 +136,60 @@ async def _get_turn_number(gs: GameState) -> int | None:
     except (LuaError, ValueError, IndexError):
         pass
     return None
+
+
+def _build_turn_state_query() -> str:
+    """GameCore-only query for current turn, local player slot, and active slots.
+
+    Safe to run during AI turn processing (no InGame context switch) and
+    fog-of-war safe (emits only integer player slots, never civ names).
+    """
+    return (
+        "local me = Game.GetLocalPlayer(); "
+        "local active = {}; "
+        "for i = 0, 63 do "
+        "  local p = Players[i]; "
+        "  if p and p:IsAlive() and p:IsTurnActive() then "
+        "    table.insert(active, tostring(i)) "
+        "  end "
+        "end; "
+        'print("TURN_STATE|" .. Game.GetCurrentGameTurn() .. "|" '
+        '.. tostring(me) .. "|" .. table.concat(active, ",")); '
+        f'print("{lq.SENTINEL}")'
+    )
+
+
+def _parse_turn_state(
+    lines: list[str],
+) -> tuple[int | None, int | None, tuple[int, ...]]:
+    """Parse ``_build_turn_state_query()`` output."""
+    for line in lines:
+        if line.startswith("TURN_STATE|"):
+            parts = line.split("|")
+            if len(parts) >= 4:
+                turn = int(parts[1])
+                local_player = int(parts[2])
+                active = tuple(
+                    int(x) for x in parts[3].split(",") if x.strip()
+                )
+                return turn, local_player, active
+    if lines:
+        try:
+            return int(lines[0]), None, ()
+        except ValueError:
+            pass
+    return None, None, ()
+
+
+async def _get_turn_state(
+    gs: GameState,
+) -> tuple[int | None, int | None, tuple[int, ...]]:
+    """Read ``(turn, local_player, active_slots)`` via GameCore only."""
+    try:
+        lines = await gs.conn.execute_read(_build_turn_state_query())
+        return _parse_turn_state(lines)
+    except (LuaError, ValueError, IndexError):
+        return None, None, ()
 
 
 async def _check_victory_proximity(gs: GameState) -> list[lq.TurnEvent]:
@@ -520,10 +575,26 @@ async def execute_end_turn(gs: GameState) -> str:
 
     # Record turn number at entry so we can detect external advancement
     # (e.g. game auto-ends turn when skip_remaining_units finishes all moves)
-    turn_at_entry = await _get_turn_number(gs)
+    # and whether AI turn processing is already in flight (cross-process safe).
+    turn_at_entry, local_at_entry, active_at_entry = await _get_turn_state(gs)
+    already_in_ai_turn = (
+        turn_at_entry is not None
+        and local_at_entry is not None
+        and local_at_entry not in active_at_entry
+    )
+    if already_in_ai_turn:
+        log.info(
+            "end_turn re-entered during active AI turn (T%s, active slots=%s) "
+            "— skipping InGame pre-checks and duplicate ACTION_ENDTURN",
+            turn_at_entry,
+            active_at_entry,
+        )
+        gs._pending_end_turn = True
+        if gs._pending_end_turn_from is None:
+            gs._pending_end_turn_from = turn_at_entry
 
     # 1. Diplomacy sessions block turn advancement
-    sessions = await gs.get_diplomacy_sessions()
+    sessions = [] if already_in_ai_turn else await gs.get_diplomacy_sessions()
     if sessions:
         session_info = []
         for s in sessions:
@@ -535,55 +606,58 @@ async def execute_end_turn(gs: GameState) -> str:
         )
 
     # 1b. Check for incoming trade deal offers (e.g. delegations from other civs)
-    try:
-        deals = await gs.get_pending_deals()
-        if deals:
-            return (
-                "Cannot end turn: incoming trade deal pending.\n"
-                + nr.narrate_pending_deals(deals)
-            )
-    except Exception:
-        log.debug("Pending deal check failed", exc_info=True)
+    if not already_in_ai_turn:
+        try:
+            deals = await gs.get_pending_deals()
+            if deals:
+                return (
+                    "Cannot end turn: incoming trade deal pending.\n"
+                    + nr.narrate_pending_deals(deals)
+                )
+        except Exception:
+            log.debug("Pending deal check failed", exc_info=True)
 
     # 2. Pre-dismiss any ExclusivePopupManager popups (wonder, disaster, era)
     # that may hold engine locks blocking turn advancement.
-    try:
-        pre_dismiss = await gs.dismiss_popup()
-        if "Dismissed" in pre_dismiss:
-            log.info("Pre-turn popup dismissed: %s", pre_dismiss)
-    except Exception:
-        log.debug("Pre-turn dismiss failed", exc_info=True)
+    if not already_in_ai_turn:
+        try:
+            pre_dismiss = await gs.dismiss_popup()
+            if "Dismissed" in pre_dismiss:
+                log.info("Pre-turn popup dismissed: %s", pre_dismiss)
+        except Exception:
+            log.debug("Pre-turn dismiss failed", exc_info=True)
 
     # 2b. World Congress gate — if WC fires this turn and no handler is
     #     registered, block end_turn and tell the agent to vote first.
     #     The WC session opens+closes within ACTION_ENDTURN synchronously,
     #     so we MUST register a handler BEFORE sending ACTION_ENDTURN.
-    try:
-        wc_status = await gs.get_world_congress()
-        if wc_status.turns_until_next <= 0 or wc_status.is_in_session:
-            n_res = len(wc_status.resolutions) if wc_status.resolutions else 0
-            # Skip gate when WC fires with 0 resolutions — nothing to vote on
-            if n_res == 0 and not wc_status.is_in_session:
-                log.info("WC fires this turn with 0 resolutions — auto-proceeding")
-            else:
-                handler_lines = await gs.conn.execute_write(
-                    f'print(__civmcp_wc_handler and "HANDLER_SET" or "NO_HANDLER"); '
-                    f'print("{lq.SENTINEL}")'
-                )
-                handler_set = any("HANDLER_SET" in l for l in handler_lines)
-                if not handler_set:
-                    return (
-                        f"World Congress fires this turn ({n_res} resolution(s), {wc_status.favor} favor). "
-                        f"Use get_world_congress() to review resolutions and targets, "
-                        f"then queue_wc_votes() to register your votes, "
-                        f"then call end_turn() again."
+    if not already_in_ai_turn:
+        try:
+            wc_status = await gs.get_world_congress()
+            if wc_status.turns_until_next <= 0 or wc_status.is_in_session:
+                n_res = len(wc_status.resolutions) if wc_status.resolutions else 0
+                # Skip gate when WC fires with 0 resolutions — nothing to vote on
+                if n_res == 0 and not wc_status.is_in_session:
+                    log.info("WC fires this turn with 0 resolutions — auto-proceeding")
+                else:
+                    handler_lines = await gs.conn.execute_write(
+                        f'print(__civmcp_wc_handler and "HANDLER_SET" or "NO_HANDLER"); '
+                        f'print("{lq.SENTINEL}")'
                     )
-    except Exception:
-        log.debug("WC imminence check failed", exc_info=True)
+                    handler_set = any("HANDLER_SET" in l for l in handler_lines)
+                    if not handler_set:
+                        return (
+                            f"World Congress fires this turn ({n_res} resolution(s), {wc_status.favor} favor). "
+                            f"Use get_world_congress() to review resolutions and targets, "
+                            f"then queue_wc_votes() to register your votes, "
+                            f"then call end_turn() again."
+                        )
+        except Exception:
+            log.debug("WC imminence check failed", exc_info=True)
 
     # 3. Check ALL EndTurnBlocking notifications at once, auto-resolve soft
     #    blockers, and report remaining hard blockers in a single message.
-    for _round in range(3):
+    for _round in range(0 if already_in_ai_turn else 3):
         try:
             blocking_lines = await gs.conn.execute_write(
                 lq.build_end_turn_blocking_query()
@@ -1119,6 +1193,9 @@ async def execute_end_turn(gs: GameState) -> str:
             "Using previous snapshot (turn %s) as baseline for pending end-turn",
             snap_before.turn,
         )
+    elif already_in_ai_turn:
+        # Avoid extra pre-turn queries when AI turn is already running
+        snap_before = gs._last_snapshot
     else:
         try:
             snap_before = await gs._take_snapshot()
@@ -1128,13 +1205,22 @@ async def execute_end_turn(gs: GameState) -> str:
 
     # Pre-turn threat scan (for fog-of-war direction tracking)
     threats_before: list[lq.ThreatInfo] = []
-    try:
-        pre_threat_lines = await gs.conn.execute_read(lq.build_threat_scan_query())
-        threats_before = lq.parse_threat_scan_response(pre_threat_lines)
-    except Exception:
-        log.debug("Pre-turn threat scan failed", exc_info=True)
+    if not already_in_ai_turn:
+        try:
+            pre_threat_lines = await gs.conn.execute_read(lq.build_threat_scan_query())
+            threats_before = lq.parse_threat_scan_response(pre_threat_lines)
+        except Exception:
+            log.debug("Pre-turn threat scan failed", exc_info=True)
 
-    turn_before = snap_before.turn if snap_before else await _get_turn_number(gs)
+    turn_before = (
+        snap_before.turn
+        if snap_before
+        else (
+            turn_at_entry
+            if turn_at_entry is not None
+            else await _get_turn_number(gs)
+        )
+    )
 
     # Request end turn — but skip if a previous ACTION_ENDTURN is still in flight.
     # This prevents duplicate requests that cause turns to skip (e.g. 412 → 415).
@@ -1162,6 +1248,9 @@ async def execute_end_turn(gs: GameState) -> str:
     # diplomacy subsystem, causing infinite hangs (seen in Games 1-5).
     turn_after = None
     advanced = False
+    stalled_slots: tuple[int, ...] = ()
+    stalled_for = 0.0
+    stall_timeout = end_turn_stall_timeout()
 
     # Phase 1: Quick check (4s) — turn sometimes advances within 1-2s
     for _ in range(8):
@@ -1182,6 +1271,13 @@ async def execute_end_turn(gs: GameState) -> str:
         # Quick polls early (catch fast turns), then escalate to 30s intervals.
         diplomacy_probed = False
         cumulative_wait = 4.0  # Phase 1 already waited ~4s
+        last_active_key: tuple[int, ...] | None = (
+            tuple(p for p in active_at_entry if p != local_at_entry)
+            if already_in_ai_turn
+            else None
+        )
+        stall_seconds = 0.0
+        local_active_seconds = 0.0
         for delay in [
             2.0,
             2.0,
@@ -1217,7 +1313,7 @@ async def execute_end_turn(gs: GameState) -> str:
         ]:
             await asyncio.sleep(delay)
             cumulative_wait += delay
-            turn_after = await _get_turn_number(gs)
+            turn_after, poll_local, poll_active = await _get_turn_state(gs)
             if (
                 turn_after is not None
                 and turn_before is not None
@@ -1225,6 +1321,41 @@ async def execute_end_turn(gs: GameState) -> str:
             ):
                 advanced = True
                 break
+            # Progress / stall tracking via GameCore-only IsTurnActive() state.
+            if poll_local is not None:
+                if poll_local in poll_active:
+                    # Local player's turn is still (or again) active: reset AI stall
+                    # timer and break early to Phase 3 once clearly not advancing.
+                    last_active_key = None
+                    stall_seconds = 0.0
+                    local_active_seconds += delay
+                    if local_active_seconds >= 15.0:
+                        log.info(
+                            "Local player still active at T%s after %.0fs — "
+                            "breaking to Phase 3 blocker/diplomacy checks",
+                            turn_after,
+                            cumulative_wait,
+                        )
+                        break
+                else:
+                    local_active_seconds = 0.0
+                    ai_slots = tuple(p for p in poll_active if p != poll_local)
+                    if ai_slots == last_active_key:
+                        stall_seconds += delay
+                    else:
+                        last_active_key = ai_slots
+                        stall_seconds = delay
+                    if stall_timeout > 0 and stall_seconds >= stall_timeout:
+                        stalled_slots = ai_slots
+                        stalled_for = stall_seconds
+                        log.warning(
+                            "AI turn stalled on slot(s) %s for %.0fs "
+                            "(threshold %.0fs) — running Phase 3 checks",
+                            ai_slots,
+                            stall_seconds,
+                            stall_timeout,
+                        )
+                        break
             # Check for game-over during longer polling intervals.
             # An opponent victory (Science, Culture, etc.) fires during
             # their turn — without this we'd wait the full 9-min timeout.
@@ -1395,10 +1526,14 @@ async def execute_end_turn(gs: GameState) -> str:
             from .autosave import get_autosave_for_turn
 
             hang_save = get_autosave_for_turn(turn_num)
+            slot_detail = ""
+            if stalled_slots:
+                slot_str = ",".join(str(s) for s in stalled_slots)
+                slot_detail = f" (AI slot {slot_str} unchanged for {int(stalled_for)}s)"
             return (
                 f"HANG:{turn_num}:{hang_save}|"
                 f"End turn requested (turn is still {turn_num}). "
-                f"AI turn processing appears stuck."
+                f"AI turn processing appears stuck{slot_detail}."
             )
         return f"End turn requested (turn is still {turn_num}). Check get_pending_diplomacy or dismiss_popup."
 

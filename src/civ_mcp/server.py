@@ -20,7 +20,7 @@ import uvicorn
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import ToolAnnotations
 
-from civ_mcp import game_launcher, heartbeat
+from civ_mcp import game_launcher, game_lifecycle, heartbeat
 from civ_mcp.game_over_watchdog import GameOverWatchdog
 from civ_mcp import narrate as nr
 from civ_mcp.version import VERSION
@@ -44,7 +44,12 @@ from civ_mcp.telemetry import (
     LocalSink,
     TelemetryEmitter,
 )
-from civ_mcp.settings import AUTO_RECOVER_ENV, auto_recover_enabled, env_flag
+from civ_mcp.settings import (
+    AUTO_RECOVER_ENV,
+    auto_recover_enabled,
+    auto_recover_mode,
+    env_flag,
+)
 from civ_mcp.web_api import (
     DISABLE_WEB_ENV,
     ENABLE_WEB_ENV,
@@ -534,8 +539,14 @@ def _connection_lost_help(error: str, failures: int, turn: Any) -> str:
 def _hang_help(hang_result: str, save_exists: bool) -> str:
     """Turn end_turn's internal ``HANG:{turn}:{save}|...`` marker into advice
     for when auto-recovery is off."""
-    marker = hang_result.split("|", 1)[0]
+    marker, _, detail = hang_result.partition("|")
     _, turn, save = marker.split(":")
+    slot_note = ""
+    if "(AI slot " in detail:
+        idx = detail.index("(AI slot ")
+        end = detail.find(")", idx)
+        if end != -1:
+            slot_note = " " + detail[idx : end + 1]
     missing = (
         ""
         if save_exists
@@ -543,10 +554,11 @@ def _hang_help(hang_result: str, save_exists: bool) -> str:
     )
     return (
         f"End turn requested, but the turn is still {turn} and nothing is "
-        "blocking it: AI turn processing appears stuck. "
+        f"blocking it: AI turn processing appears stuck{slot_note}. "
         f"{_NOT_RESTARTED}\n"
         "A long AI turn can look like this. Call end_turn again to keep "
         "waiting, and check get_pending_diplomacy and dismiss_popup.\n"
+        f'Fast recovery (no restart): try load_game_save("{save}") first (~10s).\n'
         f'If the game is frozen: restart_and_load("{save}") kills it, '
         "relaunches it and loads the autosave for this turn." + missing
     )
@@ -2108,8 +2120,9 @@ async def end_turn(
     _MAX_HANG_RETRIES = 3
     _HANG_EXTRA_WAIT = [0, 15, 30]  # extra seconds before retry per attempt
 
+    recover_mode = auto_recover_mode()
     hang_advice: str | None = None
-    if result.startswith("HANG:") and not auto_recover_enabled():
+    if result.startswith("HANG:") and recover_mode == "off":
         hang_advice = _hang_help(
             result, _hang_save_exists(result.split("|", 1)[0].split(":")[2])
         )
@@ -2133,6 +2146,75 @@ async def end_turn(
                 save_path,
             )
             # Fall through — return the hang message to agent
+        elif recover_mode == "lua":
+            gs._hang_retry_active = True
+            try:
+                conn = gs.conn
+                recovered_via: str | None = None
+                lua_ok = await game_lifecycle.try_lua_hang_reload(conn, hang_save)
+                if lua_ok:
+                    log.warning(
+                        "HANG RECOVERY (lua): session unloaded for %s, reconnecting...",
+                        hang_save,
+                    )
+                    reconnected = False
+                    for _ in range(30):
+                        try:
+                            await conn.reconnect()
+                            if conn.gamecore_index is not None:
+                                reconnected = True
+                                break
+                        except ConnectionError:
+                            pass
+                        await asyncio.sleep(1)
+                    if reconnected:
+                        recovered_via = "lua_reload"
+                    else:
+                        log.warning(
+                            "HANG RECOVERY (lua): reconnect timed out — falling back to restart_and_load"
+                        )
+                else:
+                    log.warning(
+                        "HANG RECOVERY (lua): in-game Lua reload unavailable for %s — falling back to restart_and_load",
+                        hang_save,
+                    )
+
+                if recovered_via is None:
+                    restart_result = await game_launcher.restart_and_load(hang_save)
+                    log.info(
+                        "HANG RECOVERY (lua fallback): restart_and_load: %s",
+                        restart_result,
+                    )
+                    reconnected = False
+                    for _ in range(30):
+                        try:
+                            await conn.reconnect()
+                            if conn.gamecore_index is not None:
+                                reconnected = True
+                                break
+                        except ConnectionError:
+                            pass
+                        await asyncio.sleep(1)
+                    if reconnected:
+                        recovered_via = "restart_and_load"
+
+                gs._pending_end_turn = False
+                gs._pending_end_turn_from = None
+                gs._end_turn_blocked = False
+
+                if recovered_via is not None:
+                    return (
+                        f"AUTO-RECOVERED from AI turn hang at T{hang_turn} via "
+                        f"{recovered_via} (loaded {hang_save}). "
+                        f"You are back at the start of T{hang_turn} — replay any "
+                        f"T{hang_turn} actions before calling end_turn again."
+                    )
+                return (
+                    f"HANG RECOVERY FAILED at T{hang_turn}: could not reconnect after "
+                    f"reloading {hang_save}. Try restart_and_load('{hang_save}') manually."
+                )
+            finally:
+                gs._hang_retry_active = False
         else:
             identity_before = gs._game_identity
             gs._hang_retry_active = True

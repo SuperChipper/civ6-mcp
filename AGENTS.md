@@ -308,9 +308,15 @@ get_game_overview              # verify load
 
 **When the game hangs** (AI turn loop):
 ```
+load_game_save("0_MCP_NNNN")     # try fast in-game Lua reload first (~10s, no restart)
 restart_and_load("0_MCP_NNNN")   # kill + relaunch + load (~90s)
 get_game_overview                 # verify load
 ```
+`end_turn` tracks active AI player slots in GameCore and surfaces a stall after
+`CIV_MCP_END_TURN_STALL_TIMEOUT` seconds (default `90`, `0` disables early cutoff)
+without sending InGame queries mid-AI-turn. Set `CIV_MCP_AUTO_RECOVER=lua` for
+automatic fast Lua-first recovery (falling back to `restart_and_load` and returning
+control at start-of-turn), or `CIV_MCP_AUTO_RECOVER=1` for unattended restart-and-retry.
 
 **Turn regression detection:** If you accidentally load a wrong save (e.g. the T1 scenario save instead of your autosave), `end_turn` will emit a CRITICAL warning with the correct autosave name to reload.
 
