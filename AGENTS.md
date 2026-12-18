@@ -13,6 +13,28 @@ An MCP server connecting to a live Civilization VI game via FireTuner. You can r
 - X increases → east. X decreases → west.
 - Moving from (9,24) to (9,26) is **south**, not north.
 
+## Visual settlement pilot
+
+Call `get_game_view()` to inspect the current Civ VI client without moving the camera
+(Windows, pywin32 + Pillow). Pick an origin from known city coordinates and a
+sector yourself. Call `search_settle_sites(origin_x=19, origin_y=20, direction="SE",
+priorities=["resources", "food", "near"], radius=10, limit=6)` for a numbered PNG
+and metrics. **This diagram uses +Y up**, not screen pixels or the convention above.
+E/W are ±X, N/S are ±Y. Sectors span 90 degrees. Radius 1–12; limit 1–8.
+Each goal takes a turn choosing one more site. Other goals: production, defense
+(hill/river proxy) and explore (gaps). No global top-ten prefilter. Filter via
+water="fresh" or "coast" (non-fresh coastal), include_fog=false for visible
+centers only. SCOUT locations have unknown ownership. Distance is not travel time.
+Check legality, route and escort in game; never move just because a marker exists.
+Use with_map=false for text only. For a local CLI instead of a multi-modal client:
+
+~~~powershell
+uv run --no-sync python scripts/vision.py search_settle_sites '{"origin_x":19,"origin_y":20,"direction":"SE"}' --out ../../tmp/civ-views/sites.png
+~~~
+
+Use a new PNG name each time. Open the returned file with the image reader; do
+not stringify image blocks. Do not start a second FireTuner client while connected.
+
 ## Game Start
 
 Before your first turn:

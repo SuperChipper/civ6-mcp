@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 
 from civ_mcp import lua as lq
 from civ_mcp.connection import GameConnection
+from civ_mcp.lua.settle_scan import build_site_scan
+from civ_mcp.settlement import parse_scan
 from civ_mcp.run_id import safe_filename_part
 from civ_mcp.narrate import (
     narrate_combat_estimate,
@@ -197,6 +199,10 @@ class GameState:
             lq.build_map_area_query(center_x, center_y, radius)
         )
         return lq.parse_map_response(lines)
+
+    async def settlement_snapshot(self, x: int, y: int, radius: int):
+        lines = await self.conn.execute_read(build_site_scan(x, y, radius), timeout=12.0)
+        return parse_scan(lines)
 
     async def get_strategic_map(self) -> lq.StrategicMapData:
         lines = await self.conn.execute_read(lq.build_strategic_map_query())

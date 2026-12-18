@@ -18,7 +18,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 import uvicorn
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, ToolAnnotations
 
 from civ_mcp import game_launcher, game_lifecycle, heartbeat
 from civ_mcp.game_over_watchdog import GameOverWatchdog
@@ -34,6 +34,7 @@ from civ_mcp.diary import (
 from civ_mcp.game_state import GameState
 from civ_mcp.logger import GameLogger
 from civ_mcp.map_capture import MapCapture
+from civ_mcp import settle_view, settlement
 from civ_mcp.spatial import SpatialTracker
 from civ_mcp.spectator import CameraController, PopupWatcher
 from civ_mcp.telemetry import (
@@ -970,6 +971,90 @@ async def get_global_settle_advisor(ctx: Context) -> str:
         return nr.narrate_settle_candidates(candidates)
 
     return await _logged(ctx, "get_global_settle_advisor", {}, _run)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_game_view() -> CallToolResult:
+    """Return a PNG of the current Civ VI client window, without moving the camera.
+
+    Windows only. Read the actual frame, including any popups. Not a coordinate map.
+    """
+    try:
+        image = await asyncio.to_thread(settle_view.current_view)
+        return settle_view.image_result(
+            "Civ VI | current viewport (not georeferenced)", image
+        )
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        return settle_view.image_result(f"Game view unavailable: {exc}", None)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def search_settle_sites(
+    ctx: Context,
+    origin_x: int,
+    origin_y: int,
+    direction: settlement.Direction = "ALL",
+    priorities: list[settlement.Goal] | None = None,
+    radius: int = 9,
+    water: settlement.Water = "any",
+    include_fog: bool = True,
+    limit: int = 6,
+    with_map: bool = True,
+) -> CallToolResult:
+    """Pick a sector and goals; compare distinct sites on a numbered local PNG.
+
+    Directions are board-relative (+Y up, +X right; each sector spans 90 degrees).
+    Scan radius 1..12, limit 1..8. Goals take turns, not a weighted total. Water
+    refers to fresh / non-fresh coast / any. Include fog for scouting leads;
+    exclude it for currently visible targets. The 3-hex known-city exclusion is
+    conservative. This is NOT pathfinding, founding permission or an order.
+    """
+    goals = (
+        ["resources", "food", "production"][:limit]
+        if priorities is None
+        else priorities
+    )
+    params = {
+        "origin_x": origin_x,
+        "origin_y": origin_y,
+        "direction": direction,
+        "priorities": goals,
+        "radius": radius,
+        "water": water,
+        "include_fog": include_fog,
+        "limit": limit,
+        "with_map": with_map,
+    }
+    origin = (origin_x, origin_y)
+    image = None
+
+    async def _run():
+        nonlocal image
+        settlement.validate(radius, goals, limit)
+        turn, width, tiles = await _get_game(ctx).settlement_snapshot(*origin, radius)
+        options = settlement.inventory(
+            tiles, origin, width, radius, direction, water, include_fog
+        )
+        selected = settlement.shortlist(options, goals, limit)
+        text = settlement.describe(turn, origin, direction, len(options), selected)
+        if with_map:
+            try:
+                image = await asyncio.to_thread(
+                    settle_view.board,
+                    turn,
+                    origin,
+                    width,
+                    tiles,
+                    radius,
+                    direction,
+                    selected,
+                )
+            except ImportError:
+                text += "\nPNG unavailable: install Pillow or request with_map=false."
+        return text
+
+    text = await _logged(ctx, "search_settle_sites", params, _run)
+    return settle_view.image_result(text, image)
 
 
 @mcp.tool(annotations=READ_ONLY)

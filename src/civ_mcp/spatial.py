@@ -28,6 +28,7 @@ _COORD_RE = re.compile(r"\((\d+),(\d+)\)")
 _DELIBERATE_SCAN = frozenset(
     {
         "get_map_area",
+        "search_settle_sites",
         "get_settle_advisor",
         "get_district_advisor",
         "get_wonder_advisor",
